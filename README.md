@@ -1,50 +1,62 @@
-# Relay
+# Relay: an AI chat app on AWS EKS, with an AI SRE agent
 
-A general-purpose AI chat app powered by Claude. Ask questions, draft writing, plan things or get help with code, and Relay streams the answer back as it is written.
+Relay is a chat app powered by Claude, running on Kubernetes (AWS EKS). When something breaks, an **AI SRE agent** investigates the cluster and posts the likely cause and a suggested fix to Slack, in about 12 seconds.
 
-It is built to be run and observed like a production service, not just a chat demo:
+📖 **Full write-up:** [Medium article](ADD-YOUR-MEDIUM-LINK)
 
-- **Streaming answers** from Claude over Server-Sent Events, with a Stop button.
-- **Fallback model**: if the primary model is overloaded, rate limited or unreachable, the request is retried once on a cheaper model.
-- **Cost and latency on every answer**: model, tokens in and out, cost in USD, time to first token and total time.
-- **Prometheus metrics** at `/metrics` for HTTP traffic and LLM usage (tokens, spend, errors by reason, fallbacks, time to first token).
-- **Guardrails**: per-client rate limit, max tokens per answer, message and conversation size limits.
-- **Kubernetes-ready probes**: `/healthz` (process up) and `/readyz` (fails if no API key is set).
-- **JSON logs** with a request ID, ready for Loki.
-- **Mock mode** for running without an API key.
+![Architecture](docs/images/architecture.png)
 
-## How it fits together
+## What's in it
 
-```
-Browser ──► frontend (nginx :8080) ──/api/──► backend (FastAPI :8000) ──► Claude API
-             static UI, security headers         streaming, fallback,      primary + fallback
-                                                  rate limit, /metrics
-```
+- **The app:** an nginx frontend and a Python (FastAPI) backend that streams answers from Claude, with a backup model, a rate limit, cost tracking and JSON logs.
+- **Kubernetes:** Docker images that run as non-root, packaged as Helm charts. Tested locally on kind, then deployed to EKS.
+- **Infrastructure as code:** Terraform for the VPC, EKS, ECR, Secrets Manager and IAM.
+- **CI/CD:** GitHub Actions tests, lints, builds and deploys on every push to `main`. It logs in to AWS with OIDC, so no AWS keys are stored in GitHub.
+- **Monitoring:** Prometheus, Grafana, Alertmanager, Loki and Alloy. There are 11 alert rules: 5 for Kubernetes health and 6 for AI problems such as spend, API key failures and slow answers.
+- **The AI SRE agent:** a small Python service that uses Claude with 7 read-only tools to look at pods, logs, metrics and recent changes, then reports to Slack. A human always makes the fix.
 
-| Path | What it is |
+## How the agent works
+
+1. An alert fires. Alertmanager sends it to Slack and to the agent.
+2. The agent sends the alert to Claude, with a runbook and a list of tools.
+3. Claude asks for a tool ("show me the pods"). The agent runs it and sends back the result. This repeats, up to 8 rounds.
+4. Claude writes a short report: what's wrong, the evidence, how sure it is, and the fix. The agent posts it to Slack.
+
+**Guardrails:** read-only Kubernetes access, one investigation per incident, at most 10 investigations an hour, and no secret values ever shown to the model.
+
+![Monitoring and the AI agent](docs/images/monitoring.png)
+
+## Testing the agent
+
+I broke the app 8 different ways and scored each report.
+
+![Test results](docs/images/scorecard.png)
+
+5 of 8 were right on the first try, and 7 of 8 after fixes. The fix for test 8 is in the runbook but hasn't been re-tested yet.
+
+## Repo layout
+
+| Folder | What it is |
 |---|---|
-| `app/backend/relay/main.py` | API routes, request logging and metrics middleware |
-| `app/backend/relay/llm.py` | Claude streaming, error classification, fallback, cost accounting |
-| `app/backend/relay/metrics.py` | Prometheus metric definitions |
-| `app/backend/relay/config.py` | Settings from environment variables, model prices |
-| `app/backend/tests/` | API, fallback, rate limit and metrics tests |
-| `app/frontend/public/` | Web UI (plain HTML, CSS and JS, no build step) |
-| `app/frontend/nginx/` | nginx config: serves the UI, proxies `/api/` to the backend |
+| `app/backend/` | FastAPI backend: Claude calls, fallback, rate limit, `/metrics`, tests |
+| `app/frontend/` | nginx and the chat page |
+| `agents/sre_agent/` | The AI SRE agent: `server.py`, `agent.py`, `tools.py`, `runbook.md` |
+| `helm/relay/` | Helm chart for the app, with alerts, dashboard and Ingress |
+| `helm/sre-agent/` | Helm chart for the agent, with read-only RBAC |
+| `monitoring/` | Values for kube-prometheus-stack, Loki and Alloy |
+| `infra/shared/` | Terraform that stays: ECR, Secrets Manager, GitHub OIDC roles |
+| `infra/eks/` | Terraform built and destroyed per session: VPC, EKS, add-ons, IAM for pods |
+| `platform/` | External Secrets, gp3 storage class, CI deploy permissions |
+| `scripts/` | `up.sh` and `down.sh`: build or tear down the whole environment |
+| `.github/workflows/` | `ci.yml` (test, build, deploy) and `infra.yml` (up/down button) |
+| `tests/load/` | k6 load test |
 
-## API
+## Run it
 
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/healthz` | Liveness |
-| `GET` | `/readyz` | Readiness: 503 if no API key and mock mode is off |
-| `GET` | `/metrics` | Prometheus metrics |
-| `GET` | `/api/info` | Models, limits and version (used by the UI) |
-| `POST` | `/api/chat` | `{"messages":[{"role":"user","content":"..."}]}`, streamed as `delta`, then `done` or `error` events |
-
-## Run it with Docker
+### Locally with Docker (no AWS needed)
 
 ```bash
-cp .env.example .env          # add your ANTHROPIC_API_KEY, or set RELAY_MOCK_LLM=true
+cp .env.example .env     # add your ANTHROPIC_API_KEY, or set RELAY_MOCK_LLM=true
 
 docker build -t relay-backend:dev app/backend
 docker build -t relay-frontend:dev app/frontend
@@ -56,35 +68,29 @@ docker run -d --name frontend --network relay -p 8080:8080 relay-frontend:dev
 
 Open http://localhost:8080. Clean up with `docker rm -f frontend backend && docker network rm relay`.
 
-## Run the backend tests
+### On AWS EKS
+
+1. Apply `infra/shared` once with Terraform.
+2. Put your Claude API key and Slack webhook into the two secrets it creates in Secrets Manager.
+3. In GitHub, go to **Actions → Infra → Run workflow** and choose **up**. Terraform builds the cluster, then `up.sh` installs everything and deploys the app.
+4. Push to `main` and the CI pipeline builds and deploys new versions.
+5. When you're done, run **Infra → down** so nothing keeps costing money.
+
+You can also run `./scripts/up.sh` and `./scripts/down.sh` from your laptop.
+
+## Backend tests
 
 ```bash
 cd app/backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-pytest          # 18 tests
+pytest
 ruff check .
 ```
 
-## Configuration
+## Security notes
 
-All settings are environment variables.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `ANTHROPIC_API_KEY` | none | Claude API key |
-| `RELAY_MOCK_LLM` | `false` | Canned answers, no key needed |
-| `RELAY_PRIMARY_MODEL` | `claude-sonnet-5-5` | First model tried |
-| `RELAY_FALLBACK_MODEL` | `claude-haiku-5-5` | Used once on a retryable error; empty to disable |
-| `RELAY_MAX_TOKENS` | `1024` | Max answer length |
-| `RELAY_REQUEST_TIMEOUT_SECONDS` | `60` | Timeout per model call |
-| `RELAY_RATE_LIMIT_PER_MINUTE` | `20` | Requests per client per minute |
-| `RELAY_ENVIRONMENT` | `local` | Shown in the UI and logs |
-| `RELAY_LOG_LEVEL` | `INFO` | Log level |
-| `RELAY_PRICES` | built in | JSON of USD prices per million tokens, per model |
-
-Built-in prices follow Anthropic's published list prices; update `RELAY_PRICES` if they change.
-
-## Roadmap
-
-This is Stage 1 of a larger project: deploy it on Kubernetes, add CI/CD, monitoring and an AI cost dashboard, RAG over runbooks, evals in CI, and an AI SRE agent that investigates alerts.
+- No API keys or webhooks in Git. They live in AWS Secrets Manager and are copied into the cluster by External Secrets.
+- No stored AWS keys. GitHub uses OIDC, and pods use EKS Pod Identity.
+- The load balancer is limited to one IP address by default.
+- The agent can only read. It cannot change or delete anything.
